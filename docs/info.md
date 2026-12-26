@@ -33,32 +33,41 @@ It has three blocks:
   valid strobe, one byte out with a busy/send handshake).
 - **A host front-end**, selected at runtime by the **MODE** pin (`uio[3]`):
   - `MODE = 0`: a **UART** (8N1) at baud = clock / 200.
-  - `MODE = 1`: a synchronous **parallel byte bus** (one byte per clock).
+  - `MODE = 1`: a synchronous **parallel byte bus** with a configurable output hold time.
 
 Both front-ends present the identical byte interface to the controller, so the
 core and protocol are the same regardless of which one is used.
 
-### Performance
+### Performance at 35 MHz
 
-At the 35 MHz target clock, the core computes a 64-byte block in about 84 cycles
-(~0.76 bytes/cycle), a theoretical ceiling of ~27 MB/s. Deliverable throughput is
-set by the host interface:
+Measurements on one TTGF26b ASIC include block boundaries and exclude
+configuration and USB transfer time.
 
-- **Parallel (MODE = 1):** an estimated ~8 MB/s for `GEN` at `HOLD_SEL = 0`,
-  ~6.5 MB/s at the default `HOLD_SEL = 1`. The workable `HOLD_SEL`, and hence the
-  real rate, depends on output-pad settling and how fast the host reads. `CRYPT`
-  is lower (each byte is a round trip).
-- **UART (MODE = 0):** 175000 baud, giving ~17.5 KB/s for `GEN` and ~8.5 KB/s for `CRYPT`.
+| Interface | Conditions | Sustained throughput |
+| --- | --- | ---: |
+| Parallel `GEN` and `CRYPT` | `HOLD_SEL = 0` | 8.15 MB/s |
+| Parallel `GEN` and `CRYPT` | `HOLD_SEL = 1` | 6.63 MB/s |
+| Parallel `GEN` and `CRYPT` | `HOLD_SEL = 2` | 5.59 MB/s |
+| Parallel `GEN` and `CRYPT` | `HOLD_SEL = 3` | 4.83 MB/s |
+| UART `GEN` | 175,000 baud, 8N1 | 17.48 kB/s |
+| UART `CRYPT` | 20 bit periods between input frames | 8.75 kB/s |
+| UART `CRYPT` | 11 bit periods between input frames, full duplex | 15.91 kB/s |
 
-Functionally validated on the Tiny Tapeout FPGA breakout (iCE40 UP5K) over both
-interfaces: single- and multi-block `GEN`, `CRYPT`, decrypt round-trip, and
-command-error handling, checked against the reference model.
+In parallel mode, `GEN` asserts VALID 88 clocks after accepting the block
+count. At `HOLD_SEL = 0`, consecutive VALID rising edges are three clocks
+apart within a block and 86 clocks apart across block boundaries. To match
+the `GEN` rate, the test host scheduled each subsequent `CRYPT` write on
+the same clock edge as the previous output.
+
+The core alone has a theoretical throughput of about 27 MB/s at 84 clocks
+per block. The [silicon report](https://github.com/egurapha/ttgf-chacha20/tree/main/silicon)
+covers interface timing and test conditions.
 
 ### Command protocol
 
-Every command is a single command byte, optionally followed by a fixed-size
-payload. After a command completes, **BUSY** returns low; wait for that before
-sending the next command.
+Each command starts with one byte followed by its payload. Collect all
+expected output and wait for **BUSY** to go low before issuing another
+command. BUSY can drop before the last output byte arrives.
 
 | Command      | Byte | Payload                                   | Effect                                              |
 |--------------|------|-------------------------------------------|-----------------------------------------------------|
@@ -72,9 +81,9 @@ Key and nonce bytes are sent in natural order (byte 0 first); they map directly
 onto the RFC 8439 little-endian state layout. The block counter advances
 automatically across multiple 64-byte blocks within one `GEN` or `CRYPT`.
 
-For `CRYPT`, the data phase is interleaved: send one plaintext byte, read one
-ciphertext byte, repeat for all `L` bytes. Decryption is the same command run on
-the ciphertext (and the same key/nonce/counter).
+For byte-at-a-time `CRYPT`, enable the receiver before sending each byte
+and read the result before sending the next. To decrypt, reload the initial
+counter and process the ciphertext with the same key and nonce.
 
 ### Status outputs
 
@@ -84,9 +93,9 @@ the ciphertext (and the same key/nonce/counter).
 
 ## How to test
 
-Reset the chip by holding `rst_n` low for at least a few clock cycles, then
-releasing it. Pick an interface with the MODE pin and talk to it with the command
-protocol above.
+Set MODE and hold `rst_n` low while starting the project clock. On the
+TTDBv3, allow 1 ms for the PWM clock to start, release reset, then wait
+2 ms before sending the first command.
 
 A minimal `GEN` run (using a known key/nonce/counter) is:
 
@@ -103,9 +112,9 @@ reference the test suite checks against). To encrypt, use `CRYPT` (`0x05`, the
 
 ### UART mode (MODE = 0)
 
-The default interface. 8 data bits, no parity, 1 stop bit; baud = clock / 200
-(175000 baud at the 35 MHz default clock). On the Tiny Tapeout demo board this
-connects to the RP2040 USB-serial bridge, so a PC can drive it directly.
+UART uses 8N1 framing at the project clock frequency divided by 200
+(175,000 baud at 35 MHz). Enable reception before transmitting. The
+response can start during the final stop bit of the input frame.
 
 - **RX** = `ui[3]` (host → chip)
 - **TX** = `uo[4]` (chip → host)
@@ -120,21 +129,15 @@ A faster byte-at-a-time interface for a host that shares the chip's clock.
 - **Data out** = `uo[7:0]`; read it while **VALID** (`uio[1]`) is high.
 - **BUSY** = `uio[2]`, **ERR** = `uio[6]`.
 - **HOLD_SEL** (`uio[5:4]`) sets how long each output byte is held: `HOLD_SEL + 1`
-  clock cycles (1–4). Use a longer hold to give a latency-bound reader and the
-  output pad more time to settle. The GF180 output pad's maximum toggle rate is
-  not yet characterised, so raise HOLD_SEL on real silicon if a fast reader misses
-  bytes.
+  clock cycles (1–4). Sample near the midpoint of the VALID pulse.
+  At 35 MHz with `HOLD_SEL = 0`, this is about 14 ns after the rising edge.
 
-Host requirements in parallel mode: drive MODE high before operating; pulse WR
-for exactly one cycle per byte; and wait for BUSY low between commands. The
-`CRYPT` data phase can be streamed back to back (one plaintext byte in, one
-ciphertext byte out) with no pacing at the 64-byte block boundaries: the
-controller holds a byte that arrives while it is recomputing the next keystream
-block.
+The controller buffers one input byte while computing the next keystream
+block. Allow for the 86-clock gap at block boundaries when scheduling writes.
 
 ## External hardware
 
-None required. In UART mode the design is driven over the Tiny Tapeout demo
-board's RP2040 USB-serial bridge from a PC. Parallel mode is optional and is
-intended for a clock-synchronous host such as an RP2040 PIO program or an FPGA
-(for example via the Tiny Tapeout FPGA dev board or a PMOD).
+The silicon tests used the TTGF26b ASIC breakout, a TTDBv3 demo board
+running firmware 3.1.2 and a USB host. The RP2350B generated the project
+clock and drove both interfaces. A separate synchronous host such as an
+FPGA can also drive the parallel bus.

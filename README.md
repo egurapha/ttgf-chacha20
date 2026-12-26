@@ -31,3 +31,17 @@ The Verilog sources are in [`src/`](src) (a ChaCha20 block engine, a command FSM
 cd test
 ./run_unit_tests.sh
 ```
+
+## Update
+
+**25 December 2026.** The TTGF26b ASIC passed UART and parallel I/O tests at 35 MHz.
+Parallel throughput reached 8.15 MB/s across consecutive 64-byte blocks.
+
+[Silicon measurements](silicon/README.md) · [Hardware test procedure](silicon/TESTING.md)
+
+<p align="center">
+  <a href="silicon/ttgf26b-cob-breakout.jpg">
+    <img src="silicon/ttgf26b-cob-breakout.jpg" width="480" alt="TTGF26b die and wire bonds at the center of the Tiny Tapeout breakout board">
+  </a><br>
+  <em>TTGF26b ASIC on the chip-on-board breakout (v0.2).</em>
+</p>
